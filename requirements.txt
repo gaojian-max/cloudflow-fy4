@@ -1,0 +1,9 @@
+streamlit>=1.35
+numpy>=1.24
+opencv-python-headless>=4.8
+h5py>=3.9
+scipy>=1.10
+matplotlib>=3.7
+pandas>=2.0
+
+Pillow>=10
