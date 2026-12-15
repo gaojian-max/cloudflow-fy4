@@ -13,9 +13,10 @@ from PIL import Image
 from core import scan, timestamp, datasets, read, flow, predict, metrics
 
 cv2.setNumThreads(1)
-st.set_page_config(page_title='CloudFlow V4.0', layout='wide')
-st.title('CloudFlow V4.0 · 风云四号光流实验室')
+st.set_page_config(page_title='CloudFlow V4.1', layout='wide')
+st.title('CloudFlow V4.1 · 风云四号光流实验室')
 st.caption('科研教学 · HDF5 · 像素坐标 · 非业务预报')
+st.caption('大文件不等于大计算区域：仍按选定区域读取，计算预算保持800万像元×步×算法。')
 with st.expander('算法原理与经典文献'):
     st.latex(r'I_xu+I_yv+I_t=0')
     st.latex(r'E=\iint[(I_xu+I_yv+I_t)^2+\alpha^2(|\nabla u|^2+|\nabla v|^2)]dxdy')
@@ -40,7 +41,7 @@ def run(files, source):
     h,w=shapes[key]
     if min(h,w)<32: raise ValueError('区域至少32×32')
     c=st.columns(4); x=c[0].number_input('起始列',0,w-32,0); y=c[1].number_input('起始行',0,h-32,0)
-    width=c[2].number_input('宽度',32,min(512,w-x),min(256,w-x)); height=c[3].number_input('高度',32,min(512,h-y),min(192,h-y))
+    width=c[2].number_input('宽度',32,min(1024,w-x),min(256,w-x)); height=c[3].number_input('高度',32,min(1024,h-y),min(192,h-y))
     roi=np.s_[y:y+height,x:x+width]
     i=st.selectbox('当前帧',range(1,len(files)),format_func=lambda j:files[j].name)
     methods=st.multiselect('算法（可多选）',['Farneback','DIS','HS','LK','Persistence','双向融合'],default=['Farneback'])
@@ -111,9 +112,12 @@ mode=st.radio('数据来源',['模拟数据','上传 HDF5 文件'],horizontal=Tr
 try:
     if mode=='模拟数据': run(scan(Path(__file__).parent/'demo_data'),'demo')
     else:
-        uploads=st.file_uploader('上传连续文件（最多12个，总计200 MB）',type=['hdf','hdf5','h5'],accept_multiple_files=True)
+        limit=st.radio('上传容量模式',['云端稳健（单个200 MiB，总计400 MiB）','大文件（单个500 MiB，总计1000 MiB，建议本地使用）'])
+        single,total,count=(200,400,12) if limit.startswith('云端') else (500,1000,24)
+        st.caption(f'最多{count}帧；单文件{single} MiB，总计{total} MiB。大文件模式可能超出云端内存。')
+        uploads=st.file_uploader('上传连续文件',type=['hdf','hdf5','h5'],accept_multiple_files=True)
         if uploads:
-            if len(uploads)>12 or sum(u.size for u in uploads)>200*1024**2 or any(u.size>100*1024**2 for u in uploads): raise ValueError('超过上传限制')
+            if len(uploads)>count or sum(u.size for u in uploads)>total*1024**2 or any(u.size>single*1024**2 for u in uploads): raise ValueError('超过当前模式上传限制，请减少文件或切换模式')
             with TemporaryDirectory() as folder:
                 ids=[]
                 for j,u in enumerate(uploads):
