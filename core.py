@@ -1,91 +1,120 @@
 from pathlib import Path
 from datetime import datetime
 import re
+import cv2
 import h5py
 import numpy as np
-import cv2
+from scipy.ndimage import distance_transform_edt
 from scipy.interpolate import griddata
 
 def timestamp(p):
     m=re.search(r'(?<!\d)(\d{14})(?!\d)',Path(p).name)
-    if not m: raise ValueError(f'文件名缺少14位观测时间: {p}')
+    if not m: raise ValueError('文件名缺少14位观测时间: '+Path(p).name)
     return datetime.strptime(m[1],'%Y%m%d%H%M%S')
 
 def scan(folder):
-    return sorted((p for p in Path(folder).rglob('*') if p.suffix.lower() in {'.hdf','.hdf5','.h5'} and p.is_file()),key=timestamp)
+    return sorted((p for p in Path(folder).rglob('*') if p.is_file() and p.suffix.lower() in ('.hdf','.h5','.hdf5')),key=timestamp)
 
 def datasets(p):
     out={}
     with h5py.File(p,'r') as f:
-        def inspect(group, prefix='', seen=None):
-            seen=set() if seen is None else seen
-            addr=h5py.h5o.get_info(group.id).addr
-            if addr in seen: return
-            seen.add(addr)
-            for name in group:
-                if not isinstance(group.get(name,getlink=True),h5py.HardLink): raise ValueError('不支持 HDF 外部或软链接')
-                obj=group[name]; path=prefix+name
-                if isinstance(obj,h5py.Group): inspect(obj,path+'/',seen)
-                elif isinstance(obj,h5py.Dataset):
-                    if obj.is_virtual or obj.external: raise ValueError('不支持外部存储数据集')
-                    out[path]=obj.shape
-        inspect(f)
+        f.visititems(lambda n,o: out.update({n:o.shape}) if isinstance(o,h5py.Dataset) else None)
     return out
 
-def read(p,key,lut=None,roi=None):
+def read(p,key,lut,roi):
     with h5py.File(p,'r') as f:
-        d=f[key]; a=np.asarray(d[roi if roi else np.s_[:,:]],dtype=np.float32)
-        valid=np.isfinite(a)
-        for k in ('_FillValue','FillValue','missing_value'):
-            if k in d.attrs:
-                for v in np.asarray(d.attrs[k]).ravel(): valid &= a!=v
+        d=f[key]; a=d[roi].astype(np.float32); valid=np.isfinite(a)
+        for name in ('_FillValue','FillValue','missing_value'):
+            if name in d.attrs:
+                for v in np.asarray(d.attrs[name]).ravel(): valid &= a!=v
         if 'valid_range' in d.attrs:
-            lo,hi=np.asarray(d.attrs['valid_range']).ravel(); valid &= (a>=lo)&(a<=hi)
+            r=np.asarray(d.attrs['valid_range']).ravel(); valid &= (a>=r[0])&(a<=r[-1])
         if lut:
-            if f[lut].size>1000000: raise ValueError('定标表过大')
-            table=np.asarray(f[lut][:],dtype=np.float32).squeeze()
-            if table.ndim!=1: raise ValueError('定标表必须为一维')
-            valid &= (a>=0)&(a<len(table))&(a==np.floor(a))
-            b=np.full(a.shape,np.nan,np.float32); b[valid]=table[a[valid].astype(int)]
-            for k in ('_FillValue','FillValue','missing_value'):
-                if k in f[lut].attrs:
-                    for v in np.asarray(f[lut].attrs[k]).ravel(): b[b==v]=np.nan
-            return b
-        a[~valid]=np.nan; return a
+            table=f[lut][:].astype(np.float32); valid &= (a>=0)&(a<len(table))&(a==np.floor(a)); b=np.full(a.shape,np.nan,np.float32); b[valid]=table[a[valid].astype(int)]; a=b
+            for name in ('_FillValue','FillValue','missing_value'):
+                if name in f[lut].attrs:
+                    for v in np.asarray(f[lut].attrs[name]).ravel(): valid &= a!=v
+        a[~valid]=np.nan; a[~np.isfinite(a)]=np.nan
+        return a
 
-def normalize(a,b):
-    vals=np.concatenate([a[np.isfinite(a)],b[np.isfinite(b)]])
-    if not len(vals): raise ValueError('没有有效像元')
-    lo,hi=np.percentile(vals,[1,99]); hi=max(hi,lo+1e-6)
-    return [np.nan_to_num(np.clip((x-lo)/(hi-lo)*255,0,255)).astype('uint8') for x in (a,b)]
+def images(a,b):
+    lo,hi=np.nanpercentile(np.stack([a,b]),[1,99]); scale=max(hi-lo,1e-6)
+    def convert(x):
+        valid=np.isfinite(x)
+        if not valid.any(): raise ValueError('无有效像元')
+        if not valid.all(): x=x[tuple(distance_transform_edt(~valid,return_distances=False,return_indices=True))]
+        return np.clip((x-lo)/scale*255,0,255).astype('uint8')
+    return convert(a),convert(b)
 
-def flow(a,b,method='Farneback',alpha=1.,iterations=100):
-    x,y=normalize(a,b)
-    if method=='Persistence': return np.zeros((*a.shape,2),np.float32)
-    if method=='Farneback': return cv2.calcOpticalFlowFarneback(x,y,None,.5,4,21,5,7,1.5,0)
-    if method=='DIS': return cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM).calc(x,y,None)
-    if method=='LK':
-        p=cv2.goodFeaturesToTrack(x,1000,.01,7)
-        if p is None: raise ValueError('无可跟踪特征')
-        q,s,_=cv2.calcOpticalFlowPyrLK(x,y,p,None); ok=s.ravel()==1
-        p=p.reshape(-1,2)[ok]; q=q.reshape(-1,2)[ok]
-        if len(p)<3: raise ValueError('有效特征不足')
-        yy,xx=np.indices(a.shape); return griddata(p,q-p,(xx,yy),method='nearest').astype('float32')
-    x=x.astype('float32')/255; y=y.astype('float32')/255
-    ix=cv2.Sobel((x+y)/2,-1,1,0,ksize=3)/8; iy=cv2.Sobel((x+y)/2,-1,0,1,ksize=3)/8; it=y-x
-    u=np.zeros_like(x); v=u.copy(); kernel=np.array([[1,2,1],[2,0,2],[1,2,1]],np.float32)/12
-    for _ in range(iterations):
-        m=cv2.filter2D(u,-1,kernel); n=cv2.filter2D(v,-1,kernel); z=(ix*m+iy*n+it)/(alpha**2+ix**2+iy**2); u=m-ix*z; v=n-iy*z
-    return np.stack([u,v],-1)
+def grid(shape):
+    y,x=np.indices(shape,dtype=np.float32); return x,y
 
-def predict(a,f,steps):
-    yy,xx=np.indices(a.shape,dtype=np.float32); x=xx.copy(); y=yy.copy(); result=[]
+def remap(a,x,y):
+    return cv2.remap(a,x.astype(np.float32),y.astype(np.float32),cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=float('nan'))
+
+def hs(a,b,alpha,it):
+    a=a.astype(np.float32)/255; b=b.astype(np.float32)/255
+    # coarse-to-fine incremental HS
+    sizes=[(a.shape[1],a.shape[0])]
+    while min(sizes[-1])>=64 and len(sizes)<4: sizes.append(tuple((v+1)//2 for v in sizes[-1]))
+    f=None
+    for w,h in reversed(sizes):
+        A=cv2.resize(a,(w,h),interpolation=cv2.INTER_AREA); B=cv2.resize(b,(w,h),interpolation=cv2.INTER_AREA)
+        if f is None: f=np.zeros((h,w,2),np.float32)
+        else:
+            oh,ow=f.shape[:2]; f=cv2.resize(f,(w,h)); f*=np.array([w/ow,h/oh],np.float32)
+        x,y=grid((h,w))
+        for _ in range(3):
+            W=cv2.remap(B,x+f[...,0],y+f[...,1],cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+            ix=cv2.Sobel((A+W)/2,-1,1,0,ksize=3,scale=1/8); iy=cv2.Sobel((A+W)/2,-1,0,1,ksize=3,scale=1/8); t=W-A
+            u=np.zeros_like(A); v=u.copy(); den=alpha**2+ix*ix+iy*iy
+            for j in range(it):
+                U=cv2.blur(u,(3,3)); V=cv2.blur(v,(3,3)); d=(ix*U+iy*V+t)/den; u=U-ix*d; v=V-iy*d
+            f+=np.stack([u,v],-1)
+    return f
+
+def estimate(a,b,m,alpha,it):
+    if m=='Persistence': return np.zeros((*a.shape,2),np.float32)
+    if m=='HS': return hs(a,b,alpha,it)
+    if m=='LK':
+        p=cv2.goodFeaturesToTrack(a,600,.005,5)
+        if p is None: raise ValueError('无足够特征点')
+        q,s,_=cv2.calcOpticalFlowPyrLK(a,b,p,None,winSize=(21,21),maxLevel=3)
+        r,t,_=cv2.calcOpticalFlowPyrLK(b,a,q,None,winSize=(21,21),maxLevel=3)
+        ok=(s.ravel()>0)&(t.ravel()>0)&(np.linalg.norm(r-p,axis=2).ravel()<1.5)
+        if ok.sum()<3: raise ValueError('可靠特征点不足')
+        x,y=grid(a.shape); return griddata(p[ok,0],(q-p)[ok,0],(x,y),method='nearest').astype(np.float32)
+    if m=='DIS': return cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM).calc(a,b,None)
+    return cv2.calcOpticalFlowFarneback(a,b,None,.5,5,21,5,7,1.5,0)
+
+def flow(a,b,m,alpha=.2,iterations=100):
+    A,B=images(a,b)
+    if m!='双向融合': return estimate(A,B,m,alpha,iterations)
+    # current-grid forward velocity from backward estimation; compare opposite direction
+    back=estimate(B,A,'DIS',alpha,iterations); forward=estimate(A,B,'Farneback',alpha,iterations)
+    x,y=grid(a.shape); warped=np.stack([remap(forward[...,j],x+back[...,0],y+back[...,1]) for j in range(2)],-1)
+    err=np.linalg.norm(warped+back,axis=-1); weight=np.where(np.isfinite(err),np.exp(-err**2/4)*.5,0).astype(np.float32)
+    current=-back*(1-weight[...,None])+np.nan_to_num(warped)*weight[...,None]
+    # map current-grid estimate back to previous grid for common extrapolator
+    f=np.stack([remap(current[...,j],x+forward[...,0],y+forward[...,1]) for j in range(2)],-1)
+    return np.where(np.isfinite(f),f,forward).astype(np.float32)
+
+def predict(b,f,steps):
+    x,y=grid(b.shape)
+    # approximate inverse mapping to put forward field on current grid
+    X=x.copy(); Y=y.copy()
+    for _ in range(4):
+        X,Y=(x-cv2.remap(f[...,0],X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE), y-cv2.remap(f[...,1],X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE))
+    u=cv2.remap(f[...,0],X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE); v=cv2.remap(f[...,1],X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+    X=x.copy(); Y=y.copy(); out=[]
     for _ in range(steps):
-        u=cv2.remap(f[...,0],x,y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE); v=cv2.remap(f[...,1],x,y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
-        x-=u; y-=v
-        result.append(cv2.remap(a,x,y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_CONSTANT,borderValue=float('nan')))
-    return result
+        U=cv2.remap(u,X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE); V=cv2.remap(v,X,Y,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+        mx=X-.5*U; my=Y-.5*V
+        X-=cv2.remap(u,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE); Y-=cv2.remap(v,mx,my,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+        out.append(remap(b,X,Y))
+    return out
 
-def metrics(a,b):
-    ok=np.isfinite(a)&np.isfinite(b); d=a[ok]-b[ok]
-    return dict(MAE=float(np.mean(abs(d))) if len(d) else np.nan,RMSE=float(np.sqrt(np.mean(d*d))) if len(d) else np.nan,coverage=float(ok.mean()))
+def metrics(p,t):
+    ok=np.isfinite(p)&np.isfinite(t); a=p[ok].astype(float); b=t[ok].astype(float); e=a-b
+    if not len(e): return dict(MAE=np.nan,RMSE=np.nan,Bias=np.nan,coverage=0.,Correlation=np.nan)
+    return dict(MAE=np.mean(abs(e)),RMSE=np.sqrt(np.mean(e*e)),Bias=np.mean(e),coverage=ok.mean(),Correlation=np.corrcoef(a,b)[0,1] if len(a)>1 and a.std()>0 and b.std()>0 else np.nan)
